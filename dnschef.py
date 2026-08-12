@@ -6,7 +6,7 @@
 # for the latest version and documentation. Please forward all issues and
 # concerns to iphelix [at] thesprawl.org.
 
-DNSCHEF_VERSION = "0.4"
+DNSCHEF_VERSION = "0.5"
 
 # Copyright (C) 2019 Peter Kacherginsky, Marcello Salvati
 # All rights reserved.
@@ -47,10 +47,48 @@ import operator
 import socketserver
 import socket
 import sys
-import os
 import binascii
-import string
 import base64
+import time
+
+MAX_DNS_UDP_SIZE = 65535
+
+HTTPS_QTYPE_CODE = 65
+
+
+class _HTTPSRData(RD):
+    """Raw rdata container for TYPE65 HTTPS records."""
+    def __init__(self, data):
+        self._raw = data
+
+    def pack(self, buffer):
+        buffer.append(self._raw)
+
+    def __repr__(self):
+        return f"HTTPS {self._raw.hex()}"
+
+
+def parse_nameserver_entry(entry):
+    parts = str(entry).split('#')
+    host = parts[0].strip()
+    port = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "53"
+    protocol = parts[2].strip().lower() if len(parts) > 2 and parts[2].strip() else "udp"
+
+    if protocol not in {"udp", "tcp"}:
+        log.warning(f"Invalid upstream protocol '{protocol}' in nameserver '{entry}', using udp")
+        protocol = "udp"
+
+    return host, port, protocol
+
+
+def recv_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
 
 
 class DNSChefFormatter(logging.Formatter):
@@ -73,6 +111,41 @@ class DNSChefFormatter(logging.Formatter):
 
         return result
 
+
+class DNSChefConsoleFilter(logging.Filter):
+    def __init__(self, debug_enabled=False, target_only=False):
+        super().__init__()
+        self.debug_enabled = debug_enabled
+        self.target_only = target_only
+
+    def filter(self, record):
+        # Always show warnings/errors.
+        if record.levelno >= logging.WARNING:
+            return True
+
+        # In debug mode, keep full visibility.
+        if self.debug_enabled:
+            return True
+
+        # If target-only mode is disabled, keep default behavior.
+        if not self.target_only:
+            return True
+
+        # For request logs, only show records matching fakedomains targets.
+        if getattr(record, "dns_request", False):
+            return bool(getattr(record, "dns_target", False))
+
+        # Keep non-request informational startup/runtime messages.
+        return True
+
+
+def configure_console_filter(debug=False, target_only=False):
+    for existing in list(log_ch.filters):
+        if isinstance(existing, DNSChefConsoleFilter):
+            log_ch.removeFilter(existing)
+    log_ch.addFilter(DNSChefConsoleFilter(debug_enabled=debug, target_only=target_only))
+
+
 log = logging.getLogger("dnschef")
 log.setLevel(logging.DEBUG)
 
@@ -80,20 +153,61 @@ log_ch = logging.StreamHandler()
 log_ch.setLevel(logging.INFO)
 log_ch.setFormatter(DNSChefFormatter(datefmt="%H:%M:%S"))
 log.addHandler(log_ch)
+configure_console_filter()
 
 # DNSHandler Mixin. The class contains generic functions to parse DNS requests and
 # calculate an appropriate response based on user parameters.
 class DNSHandler():
 
+    def pick_nameserver(self):
+        entry = random.choice(self.server.nameservers)
+        host, port, protocol = parse_nameserver_entry(entry)
+        return host, port, protocol, entry
+
+    def request_info(self, message, target_domain=False):
+        log.info(
+            message,
+            extra={"dns_request": True, "dns_target": bool(target_domain)}
+        )
+
+    def has_fake_match(self, fake_records):
+        return any(value not in (False, None, "") for value in fake_records.values())
+
+    def empty_noerror_response(self, query):
+        response = DNSRecord(
+            DNSHeader(id=query.header.id, bitmap=query.header.bitmap, qr=1, aa=1, ra=1),
+            q=query.q
+        )
+        return response.pack()
+
+    def fake_https_response(self, query, qname):
+        """Return TYPE65 HTTPS record advertising h2 only — no h3, no ECH."""
+        response = DNSRecord(
+            DNSHeader(id=query.header.id, bitmap=query.header.bitmap, qr=1, aa=1, ra=1),
+            q=query.q
+        )
+        # RFC 9460: priority(2) + target(".") + SvcParam alpn=h2
+        alpn_value = b'\x02h2'
+        rdata  = (1).to_bytes(2, 'big')            # priority = 1
+        rdata += b'\x00'                            # target = "." (root)
+        rdata += (1).to_bytes(2, 'big')            # SvcParam key = alpn(1)
+        rdata += len(alpn_value).to_bytes(2, 'big')
+        rdata += alpn_value
+        response.add_answer(RR(qname, HTTPS_QTYPE_CODE, rdata=_HTTPSRData(rdata)))
+        return response.pack()
+
     def parse(self, data):
-        response = ""
+        response = None
+        transport = getattr(self, "transport", "udp")
+        log.debug(f"{self.client_address[0]}: received {len(data)} bytes over {transport}")
 
         try:
             # Parse data as DNS
             d = DNSRecord.parse(data)
 
-        except Exception:
-            log.error(f"{self.client_address[0]}: ERROR: invalid DNS request")
+        except Exception as e:
+            sample = data[:32].hex()
+            log.error(f"{self.client_address[0]}: ERROR: invalid DNS request ({e}); sample={sample}")
 
         else:
             # Only Process DNS Queries
@@ -107,14 +221,40 @@ class DNSHandler():
                 # Chop off the last period
                 if qname[-1] == '.': qname = qname[:-1]
 
-                qtype = QTYPE[d.q.qtype]
-
                 # Find all matching fake DNS records for the query name or get False
                 fake_records = dict()
-
                 for record in self.server.nametodns:
-
                     fake_records[record] = self.findnametodns(qname, self.server.nametodns[record])
+
+                target_domain = self.has_fake_match(fake_records)
+                strict_match = self.server.strict_fakedomains and target_domain
+
+                qtype_code = d.q.qtype
+                try:
+                    qtype = QTYPE[qtype_code]
+                except (KeyError, DNSError):
+                    # Unsupported QTYPE (e.g., 65/HTTPS)
+                    qtype = f"TYPE{qtype_code}"
+                    if strict_match:
+                        if qtype_code == HTTPS_QTYPE_CODE:
+                            self.request_info(
+                                f"{self.client_address[0]}: cooking fake HTTPS record for {qname} (h2 only, no h3/ECH)",
+                                target_domain=target_domain
+                            )
+                            return self.fake_https_response(d, qname)
+                        self.request_info(
+                            f"{self.client_address[0]}: strict-fakedomains blocking unsupported qtype '{qtype}' for {qname}",
+                            target_domain=target_domain
+                        )
+                        return self.empty_noerror_response(d)
+
+                    host, port, protocol, nameserver = self.pick_nameserver()
+                    self.request_info(
+                        f"{self.client_address[0]}: proxying unsupported qtype '{qtype}' for {qname} via {nameserver}",
+                        target_domain=target_domain
+                    )
+                    response = self.proxyrequest(data, host, port, protocol)
+                    return response
 
                 # Check if there is a fake record for the current request qtype
                 if qtype in fake_records and fake_records[qtype]:
@@ -124,7 +264,10 @@ class DNSHandler():
                     # Create a custom response to the query
                     response = DNSRecord(DNSHeader(id=d.header.id, bitmap=d.header.bitmap, qr=1, aa=1, ra=1), q=d.q)
 
-                    log.info(f"{self.client_address[0]}: cooking the response of type '{qtype}' for {qname} to {fake_record}")
+                    self.request_info(
+                        f"{self.client_address[0]}: cooking the response of type '{qtype}' for {qname} to {fake_record}",
+                        target_domain=target_domain
+                    )
 
                     # IPv6 needs additional work before inclusion:
                     if qtype == "AAAA":
@@ -191,7 +334,10 @@ class DNSHandler():
                     response = response.pack()
 
                 elif qtype == "*" and not None in list(fake_records.values()):
-                    log.info(f"{self.client_address[0]}: cooking the response of type 'ANY' for {qname} with all known fake records")
+                    self.request_info(
+                        f"{self.client_address[0]}: cooking the response of type 'ANY' for {qname} with all known fake records",
+                        target_domain=target_domain
+                    )
 
                     response = DNSRecord(DNSHeader(id=d.header.id, bitmap=d.header.bitmap,qr=1, aa=1, ra=1), q=d.q)
 
@@ -264,10 +410,23 @@ class DNSHandler():
 
                 # Proxy the request
                 else:
-                    log.info(f"{self.client_address[0]}: proxying the response of type '{qtype}' for {qname}")
+                    if strict_match:
+                        self.request_info(
+                            f"{self.client_address[0]}: strict-fakedomains blocking qtype '{qtype}' for {qname}",
+                            target_domain=target_domain
+                        )
+                        response = self.empty_noerror_response(d)
+                        return response
 
-                    nameserver_tuple = random.choice(self.server.nameservers).split('#')
-                    response = self.proxyrequest(data, *nameserver_tuple)
+                    host, port, protocol, nameserver = self.pick_nameserver()
+                    self.request_info(
+                        f"{self.client_address[0]}: proxying the response of type '{qtype}' for {qname} via {nameserver}",
+                        target_domain=target_domain
+                    )
+                    response = self.proxyrequest(data, host, port, protocol)
+
+            else:
+                log.debug(f"{self.client_address[0]}: skipping non-query dns message (qr={QR[d.header.qr]})")
 
         return response
 
@@ -307,7 +466,12 @@ class DNSHandler():
     # Obtain a response from a real DNS server.
     def proxyrequest(self, request, host, port="53", protocol="udp"):
         reply = None
+        protocol = protocol.lower()
         try:
+            if protocol not in {"udp", "tcp"}:
+                log.warning(f"Invalid protocol '{protocol}' for upstream {host}:{port}, using udp")
+                protocol = "udp"
+
             if self.server.ipv6:
 
                 if protocol == "udp":
@@ -327,7 +491,7 @@ class DNSHandler():
 
             if protocol == "udp":
                 sock.sendto(request, (host, int(port)))
-                reply = sock.recv(1024)
+                reply = sock.recv(MAX_DNS_UDP_SIZE)
                 sock.close()
 
             elif protocol == "tcp":
@@ -337,14 +501,19 @@ class DNSHandler():
                 length = binascii.unhexlify("%04x" % len(request))
                 sock.sendall(length+request)
 
-                # Strip length from the response
-                reply = sock.recv(1024)
-                reply = reply[2:]
+                # Read TCP DNS frame fully
+                header = recv_exact(sock, 2)
+                if len(header) != 2:
+                    raise IOError("incomplete TCP DNS length prefix")
+                expected = int.from_bytes(header, byteorder="big")
+                reply = recv_exact(sock, expected)
+                if len(reply) != expected:
+                    raise IOError(f"incomplete TCP DNS payload ({len(reply)}/{expected} bytes)")
 
                 sock.close()
 
         except Exception as e:
-            log.error(f"[!] Could not proxy request: {e}")
+            log.error(f"[!] Could not proxy request to {host}:{port}/{protocol}: {e}")
         else:
             return reply
 
@@ -352,21 +521,28 @@ class DNSHandler():
 class UDPHandler(DNSHandler, socketserver.BaseRequestHandler):
 
     def handle(self):
-        (data, socket) = self.request
+        self.transport = "udp"
+        (data, sock) = self.request
         response = self.parse(data)
 
         if response:
-            socket.sendto(response, self.client_address)
+            sock.sendto(response, self.client_address)
 
 # TCP DNS Handler for incoming requests
 class TCPHandler(DNSHandler, socketserver.BaseRequestHandler):
 
     def handle(self):
-        data = self.request.recv(1024)
+        self.transport = "tcp"
+        header = recv_exact(self.request, 2)
+        if len(header) != 2:
+            log.error(f"{self.client_address[0]}: short TCP DNS length prefix")
+            return
+        expected = int.from_bytes(header, byteorder="big")
+        data = recv_exact(self.request, expected)
+        if len(data) != expected:
+            log.error(f"{self.client_address[0]}: short TCP DNS payload ({len(data)}/{expected} bytes)")
+            return
 
-        # Remove the addition "length" parameter used in the
-        # TCP DNS protocol
-        data = data[2:]
         response = self.parse(data)
 
         if response:
@@ -378,10 +554,11 @@ class TCPHandler(DNSHandler, socketserver.BaseRequestHandler):
 class ThreadedUDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
 
     # Override SocketServer.UDPServer to add extra parameters
-    def __init__(self, server_address, RequestHandlerClass, nametodns, nameservers, ipv6, log):
+    def __init__(self, server_address, RequestHandlerClass, nametodns, nameservers, ipv6, log, strict_fakedomains=False):
         self.nametodns  = nametodns
         self.nameservers = nameservers
         self.ipv6        = ipv6
+        self.strict_fakedomains = strict_fakedomains
         self.address_family = socket.AF_INET6 if self.ipv6 else socket.AF_INET
         self.log = log
 
@@ -393,22 +570,23 @@ class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
     # Override SocketServer.TCPServer to add extra parameters
-    def __init__(self, server_address, RequestHandlerClass, nametodns, nameservers, ipv6, log):
+    def __init__(self, server_address, RequestHandlerClass, nametodns, nameservers, ipv6, log, strict_fakedomains=False):
         self.nametodns   = nametodns
         self.nameservers = nameservers
         self.ipv6        = ipv6
+        self.strict_fakedomains = strict_fakedomains
         self.address_family = socket.AF_INET6 if self.ipv6 else socket.AF_INET
         self.log = log
 
         socketserver.TCPServer.__init__(self, server_address, RequestHandlerClass)
 
 # Initialize and start the DNS Server
-def start_cooking(interface, nametodns, nameservers, tcp=False, ipv6=False, port="53", logfile=None):
+def start_cooking(interface, nametodns, nameservers, tcp=False, ipv6=False, port="53", logfile=None, debug=False, strict_fakedomains=False):
     try:
 
         if logfile:
             fh = logging.FileHandler(logfile, encoding='UTF-8')
-            fh.setLevel(logging.INFO)
+            fh.setLevel(logging.DEBUG if debug else logging.INFO)
             fh.setFormatter(DNSChefFormatter(datefmt="%d/%b/%Y:%H:%M:%S %z"))
             log.addHandler(fh)
 
@@ -416,9 +594,9 @@ def start_cooking(interface, nametodns, nameservers, tcp=False, ipv6=False, port
 
         if tcp:
             log.info("DNSChef is running in TCP mode")
-            server = ThreadedTCPServer((interface, int(port)), TCPHandler, nametodns, nameservers, ipv6, log)
+            server = ThreadedTCPServer((interface, int(port)), TCPHandler, nametodns, nameservers, ipv6, log, strict_fakedomains)
         else:
-            server = ThreadedUDPServer((interface, int(port)), UDPHandler, nametodns, nameservers, ipv6, log)
+            server = ThreadedUDPServer((interface, int(port)), UDPHandler, nametodns, nameservers, ipv6, log, strict_fakedomains)
 
         # Start a thread with the server -- that thread will then start
         # more threads for each request
@@ -443,11 +621,11 @@ def start_cooking(interface, nametodns, nameservers, tcp=False, ipv6=False, port
 if __name__ == "__main__":
 
     header  = "          _                _          __  \n"
-    header += "         | | version %s  | |        / _| \n" % DNSCHEF_VERSION
+    header += "         | | version %s | |       / _| \n" % DNSCHEF_VERSION
     header += "       __| |_ __  ___  ___| |__   ___| |_ \n"
-    header += "      / _` | '_ \/ __|/ __| '_ \ / _ \  _|\n"
-    header += "     | (_| | | | \__ \ (__| | | |  __/ |  \n"
-    header += "      \__,_|_| |_|___/\___|_| |_|\___|_|  \n"
+    header += "      / _` | '_ \\/ __|/ __| '_ \\ / _ \\  _|\n"
+    header += "     | (_| | | | \\__ \\ (__| | | |  __/ |  \n"
+    header += "      \\__,_|_| |_|___/\\___|_| |_|\\___|_|  \n"
     header += "                   iphelix@thesprawl.org  \n"
 
     # Parse command line arguments
@@ -472,9 +650,17 @@ if __name__ == "__main__":
     rungroup.add_argument("-t","--tcp", action="store_true", default=False, help="Use TCP DNS proxy instead of the default UDP.")
     rungroup.add_argument("-6","--ipv6", action="store_true", default=False, help="Run in IPv6 mode.")
     rungroup.add_argument("-p","--port", metavar="53", default="53", help='Port number to listen for DNS requests.')
+    rungroup.add_argument("--debug", action="store_true", default=False, help="Enable debug logging to console and logfile")
     rungroup.add_argument("-q", "--quiet", action="store_false", dest="verbose", default=True, help="Don't show headers.")
 
     options = parser.parse_args()
+
+    if options.debug:
+        log_ch.setLevel(logging.DEBUG)
+        log.debug("Debug logging enabled")
+
+    console_target_only = bool(options.fakedomains) and not options.debug
+    configure_console_filter(debug=options.debug, target_only=console_target_only)
 
     # Print program header
     if options.verbose:
@@ -593,7 +779,7 @@ if __name__ == "__main__":
                 if fakens:
                     nametodns["NS"][domain] = False
                     log.info(f"Cooking NS replies to point to {options.fakens} not matching: {domain}")
-                    nametodns["NS"]['*.*.*.*.*.*.*.*.*.*'] = fakealias
+                    nametodns["NS"]['*.*.*.*.*.*.*.*.*.*'] = fakens
 
         else:
 
@@ -624,5 +810,10 @@ if __name__ == "__main__":
     if not options.fakeip and not options.fakeipv6 and not options.fakemail and not options.fakealias and not options.fakens and not options.file:
         log.info("No parameters were specified. Running in full proxy mode")
 
+    if options.fakedomains:
+        log.info("Fakedomains intercept mode: TYPE65/HTTPS answered with h2-only record; other unmatched qtypes blocked with empty responses")
+        if console_target_only:
+            log.info("Console filter active: showing request logs only for fakedomains targets")
+
     # Launch DNSChef
-    start_cooking(interface=options.interface, nametodns=nametodns, nameservers=nameservers, tcp=options.tcp, ipv6=options.ipv6, port=options.port, logfile=options.logfile)
+    start_cooking(interface=options.interface, nametodns=nametodns, nameservers=nameservers, tcp=options.tcp, ipv6=options.ipv6, port=options.port, logfile=options.logfile, debug=options.debug, strict_fakedomains=bool(options.fakedomains))
