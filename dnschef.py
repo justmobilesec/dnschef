@@ -3,8 +3,8 @@
 #
 # DNSChef is a highly configurable DNS Proxy for Penetration Testers 
 # and Malware Analysts. Please visit http://thesprawl.org/projects/dnschef/
-# for the latest version and documentation. Please forward all issues and
-# concerns to iphelix [at] thesprawl.org.
+# for the original project and documentation. This maintained fork is hosted at
+# https://github.com/justmobilesec/dnschef.
 
 DNSCHEF_VERSION = "0.5"
 
@@ -43,7 +43,6 @@ from ipaddress import ip_address
 import logging
 import threading
 import random
-import operator
 import socketserver
 import socket
 import sys
@@ -230,18 +229,23 @@ class DNSHandler():
                 strict_match = self.server.strict_fakedomains and target_domain
 
                 qtype_code = d.q.qtype
+
+                # Modern dnslib versions know TYPE65 as HTTPS, while older
+                # versions raise DNSError. Handle it before the QTYPE lookup so
+                # strict interception behaves consistently across versions.
+                if strict_match and qtype_code == HTTPS_QTYPE_CODE:
+                    self.request_info(
+                        f"{self.client_address[0]}: cooking fake HTTPS record for {qname} (h2 only, no h3/ECH)",
+                        target_domain=target_domain
+                    )
+                    return self.fake_https_response(d, qname)
+
                 try:
                     qtype = QTYPE[qtype_code]
                 except (KeyError, DNSError):
-                    # Unsupported QTYPE (e.g., 65/HTTPS)
+                    # Unsupported QTYPE
                     qtype = f"TYPE{qtype_code}"
                     if strict_match:
-                        if qtype_code == HTTPS_QTYPE_CODE:
-                            self.request_info(
-                                f"{self.client_address[0]}: cooking fake HTTPS record for {qname} (h2 only, no h3/ECH)",
-                                target_domain=target_domain
-                            )
-                            return self.fake_https_response(d, qname)
                         self.request_info(
                             f"{self.client_address[0]}: strict-fakedomains blocking unsupported qtype '{qtype}' for {qname}",
                             target_domain=target_domain
@@ -441,9 +445,11 @@ class DNSHandler():
         qnamelist = qname.split('.')
         qnamelist.reverse()
 
-        # HACK: It is important to search the nametodns dictionary before iterating it so that
-        # global matching ['*.*.*.*.*.*.*.*.*.*'] will match last. Use sorting for that.
-        for domain,host in sorted(iter(nametodns.items()), key=operator.itemgetter(1)):
+        # Search explicit exclusions/targets before the global wildcard used by
+        # --truedomains. Sorting by host values breaks on Python 3 because the
+        # map intentionally contains both strings and False.
+        global_wildcard = '*.*.*.*.*.*.*.*.*.*'
+        for domain,host in sorted(nametodns.items(), key=lambda item: item[0] == global_wildcard):
 
             # NOTE: It is assumed that domain name was already lowercased
             #       when it was loaded through --file, --fakedomains or --truedomains
@@ -637,7 +643,7 @@ if __name__ == "__main__":
     fakegroup.add_argument('--fakemail', metavar="mail.fake.com", help='MX name to use for matching DNS queries. If you use this parameter without specifying domain names, then all \'MX\' queries will be spoofed. Consider using --file argument if you need to define more than one MX record.')
     fakegroup.add_argument('--fakealias', metavar="www.fake.com", help='CNAME name to use for matching DNS queries. If you use this parameter without specifying domain names, then all \'CNAME\' queries will be spoofed. Consider using --file argument if you need to define more than one CNAME record.')
     fakegroup.add_argument('--fakens', metavar="ns.fake.com", help='NS name to use for matching DNS queries. If you use this parameter without specifying domain names, then all \'NS\' queries will be spoofed. Consider using --file argument if you need to define more than one NS record.')
-    fakegroup.add_argument('--file', help="Specify a file containing a list of DOMAIN=IP pairs (one pair per line) used for DNS responses. For example: google.com=1.1.1.1 will force all queries to 'google.com' to be resolved to '1.1.1.1'. IPv6 addresses will be automatically detected. You can be even more specific by combining --file with other arguments. However, data obtained from the file will take precedence over others.")
+    fakegroup.add_argument('--file', help="Specify a file containing DOMAIN=RECORD mappings grouped by DNS record type. Command-line definitions are loaded afterwards and take precedence over matching file entries.")
 
     mexclusivegroup = parser.add_mutually_exclusive_group()
     mexclusivegroup.add_argument('--fakedomains', metavar="thesprawl.org,google.com", help='A comma separated list of domain names which will be resolved to FAKE values specified in the the above parameters. All other domain names will be resolved to their true values.')
@@ -645,7 +651,7 @@ if __name__ == "__main__":
 
     rungroup = parser.add_argument_group("Optional runtime parameters.")
     rungroup.add_argument("--logfile", metavar="FILE", help="Specify a log file to record all activity")
-    rungroup.add_argument("--nameservers", metavar="8.8.8.8#53 or 4.2.2.1#53#tcp or 2001:4860:4860::8888", default='8.8.8.8', help='A comma separated list of alternative DNS servers to use with proxied requests. Nameservers can have either IP or IP#PORT format. A randomly selected server from the list will be used for proxy requests when provided with multiple servers. By default, the tool uses Google\'s public DNS server 8.8.8.8 when running in IPv4 mode and 2001:4860:4860::8888 when running in IPv6 mode.')
+    rungroup.add_argument("--nameservers", metavar="8.8.8.8#53 or 4.2.2.1#53#tcp or 2001:4860:4860::8888", default='8.8.8.8', help='A comma separated list of alternative DNS servers to use with proxied requests. Entries use HOST, HOST#PORT, or HOST#PORT#PROTOCOL syntax, where PROTOCOL is udp or tcp. A randomly selected server from the list will be used for proxy requests when provided with multiple servers. By default, the tool uses Google\'s public DNS server 8.8.8.8 when running in IPv4 mode and 2001:4860:4860::8888 when running in IPv6 mode.')
     rungroup.add_argument("-i","--interface", metavar="127.0.0.1 or ::1", default="127.0.0.1", help='Define an interface to use for the DNS listener. By default, the tool uses 127.0.0.1 for IPv4 mode and ::1 for IPv6 mode.')
     rungroup.add_argument("-t","--tcp", action="store_true", default=False, help="Use TCP DNS proxy instead of the default UDP.")
     rungroup.add_argument("-6","--ipv6", action="store_true", default=False, help="Run in IPv6 mode.")
@@ -672,8 +678,8 @@ if __name__ == "__main__":
     for qtype in list(RDMAP.keys()):
         nametodns[qtype] = dict()
 
-    if not (options.fakeip or options.fakeipv6) and (options.fakedomains or options.truedomains):
-        log.error("You have forgotten to specify which IP to use for fake responses")
+    if not (options.fakeip or options.fakeipv6 or options.fakemail or options.fakealias or options.fakens) and (options.fakedomains or options.truedomains):
+        log.error("You have forgotten to specify which record to use for fake responses")
         sys.exit(0)
 
     # Notify user about alternative listening port
