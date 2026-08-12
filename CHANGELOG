@@ -1,3 +1,16 @@
+Version 0.5
+
+* Revived and documented the Just Mobile Security maintained fork.
+* Added strict interception behavior for --fakedomains targets.
+* Added HTTPS/TYPE65 responses advertising h2 without h3 or ECH.
+* Added target-only console filtering and debug logging.
+* Improved UDP response sizing and DNS-over-TCP framing.
+* Added explicit UDP/TCP upstream nameserver parsing.
+* Proxied unknown DNS record types outside strict target mode.
+* Fixed --truedomains matching on Python 3.
+* Fixed NS reverse filtering to use the configured NS value.
+* Updated dnslib to 0.9.26 and added unit tests.
+
 Version 0.4
 
 * Ported to Python 3.6+

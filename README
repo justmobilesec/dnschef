@@ -1,343 +1,255 @@
-      _                _          __ 
-     | | version 2-jms | |       / _|
-   __| |_ __  ___  ___| |__   ___| |_ 
+# DNSChef
+
+```text
+      _                _          __
+     | | version 0.5  | |        / _|
+   __| |_ __  ___  ___| |__   ___| |_
   / _` | '_ \/ __|/ __| '_ \ / _ \  _|
- | (_| | | | \__ \ (__| | | |  __/ |  
+ | (_| | | | \__ \ (__| | | |  __/ |
   \__,_|_| |_|___/\___|_| |_|\___|_|
 
-       D O C U M E N T A T I O N
+          J M S  -  D N S  C H E F
+```
 
-DNSChef is a highly configurable DNS proxy for Penetration Testers and Malware Analysts. A DNS proxy (aka "Fake DNS") is a tool used for application network traffic analysis among other uses. For example, a DNS proxy can be used to fake requests for "badguy.com" to point to a local machine for termination or interception instead of a real host somewhere on the Internet. 
+DNSChef is a configurable DNS proxy for penetration testers and malware analysts. It can forge selected DNS responses, proxy everything else to real upstream resolvers, filter domains with wildcard rules, and listen over UDP or TCP.
 
-There are several DNS Proxies out there. Most will simply point all DNS queries a single IP address or implement only rudimentary filtering. DNSChef was developed as part of a penetration test where there was a need for a more configurable system. As a result, DNSChef is cross-platform application capable of forging responses based on inclusive and exclusive domain lists, supporting multiple DNS record types, matching domains with wildcards, proxying true responses for nonmatching domains, defining external configuration files, IPv6 and many other features. You can find detailed explanation of each of the features and suggested uses below.
+This repository is the Just Mobile Security maintained fork of the original [DNSChef project](https://github.com/iphelix/dnschef). Version `0.5` revives the Python 3 codebase and adds behavior intended for modern mobile and web traffic interception.
 
-The use of DNS Proxy is recommended in situations where it is not possible to force an application to use some other proxy server directly. For example, some mobile applications completely ignore OS HTTP Proxy settings. In these cases, the use of a DNS proxy server such as DNSChef will allow you to trick that application into forwarding connections to the desired destination.
+Use DNSChef only on systems and networks where you have authorization.
 
-Setting up a DNS Proxy
-======================
+## What is new in 0.5
 
-Before you can start using DNSChef, you must configure your machine to use a DNS nameserver with the tool running on it. You have several options based on the operating system you are going to use:
+- Strict interception for domains selected with `--fakedomains`.
+- Automatic HTTPS/TYPE65 responses that advertise HTTP/2 (`h2`) without HTTP/3 or ECH for selected targets.
+- Empty `NOERROR` responses for unconfigured record types on selected targets, preventing those queries from leaking to an upstream resolver.
+- Target-only console request logs during `--fakedomains` interception.
+- Full request visibility and protocol diagnostics with `--debug`.
+- Reliable DNS-over-TCP framing for clients and upstream resolvers.
+- Explicit upstream selection using UDP or TCP.
+- Proxying of unknown record types outside strict target interception.
+- Python 3 fixes for `--truedomains` matching and NS reverse filtering.
 
-* **Linux** - Edit */etc/resolv.conf* to include a line on the very top with your traffic analysis host (e.g add "nameserver 127.0.0.1"  if you are running locally). Alternatively, you can add a DNS server address using tools such as Network Manager. Inside the Network Manager open IPv4 Settings, select *Automatic (DHCP) addresses only* or *Manual* from the *Method* drop down box and edit *DNS Servers* text box to include an IP address with DNSChef running.
+See [CHANGELOG](CHANGELOG) for the complete release history.
 
-* **Windows** - Select *Network Connections* from the *Control Panel*. Next select one of the connections (e.g. "Local Area Connection"), right-click on it and select properties. From within a newly appearing dialog box, select *Internet Protocol (TCP/IP)* and click on properties. At last select *Use the following DNS server addresses* radio button and enter the IP address with DNSChef running. For example, if running locally enter 127.0.0.1.
+## Requirements and installation
 
-* **OS X** - Open *System Preferences* and click on the *Network* icon. Select the active interface and fill in the *DNS Server* field. If you are using Airport then you will have to click on *Advanced...* button and edit DNS servers from there. Alternatively, you can edit */etc/resolv.conf* and add a fake nameserver to the very top there (e.g "nameserver 127.0.0.1").
+DNSChef requires Python 3 and `dnslib 0.9.26`.
 
-* **iOS** - Open *Settings* and select *General*. Next select on *Wi-Fi* and click on a blue arrow to the right of an active Access Point from the list. Edit DNS entry to point to the host with DNSChef running. Make sure you have disabled Cellular interface (if available).
+```bash
+git clone git@github.com:justmobilesec/dnschef.git
+cd dnschef
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+```
 
-* **Android** - Open *Settings* and select *Wireless and network*.  Click on *Wi-Fi settings* and select *Advanced* after pressing the *Options* button on the phone. Enable *Use static IP* checkbox and configure a custom DNS server.
+Port 53 is privileged on Unix-like systems. You can initially test DNSChef on an unprivileged port such as 5353, then run it with the privileges or capabilities appropriate for your environment when using port 53.
 
-If you do not have the ability to modify device's DNS settings manually, then you still have several options involving techniques such as [ARP Spoofing](http://en.wikipedia.org/wiki/ARP_spoofing), [Rogue DHCP](http://www.yersinia.net/doc.htm) and other creative methods.
+## Quick start
 
-At last you need to configure a fake service where DNSChef will point all of the requests. For example, if you are trying to intercept web traffic, you must bring up either a separate web server running on port 80 or set up a web proxy (e.g. Burp) to intercept traffic. DNSChef will point queries to your proxy/server host with properly configured services.
+Start a normal DNS proxy on UDP port 5353:
 
-Running DNSChef
-===============
+```bash
+python3 dnschef.py --port 5353
+```
 
-DNSChef is a cross-platform application developed in Python which should run on most platforms which have a Python interpreter. You can use the supplied *dnschef.exe* executable to run it on Windows hosts without installing a Python interpreter. This guide will concentrate on Unix environments; however, all of the examples below were tested to work on Windows as well.
+Query it from another terminal:
 
-Let's get a taste of DNSChef with its most basic monitoring functionality. Execute the following command as root (required to start a server on port 53):
+```bash
+dig @127.0.0.1 -p 5353 example.com A
+```
 
-    # ./dnschef.py
-        
-              _                _          __  
-             | | version 2-jms | |       / _|
-           __| |_ __  ___  ___| |__   ___| |_ 
-          / _` | '_ \/ __|/ __| '_ \ / _ \  _|
-         | (_| | | | \__ \ (__| | | |  __/ |  
-          \__,_|_| |_|___/\___|_| |_|\___|_|  
-                       iphelix@thesprawl.org  
+Forge every A response:
 
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [*] No parameters were specified. Running in full proxy mode
+```bash
+python3 dnschef.py --port 5353 --fakeip 127.0.0.1
+```
 
+For a realistic LAN interception, bind DNSChef to the host address that the test device uses as its DNS server. The following example listens on the default DNS port 53, redirects selected domains to the interception host and enables full debug output:
 
-Without any parameters, DNSChef will run in full proxy mode. This means that all requests will simply be forwarded to an upstream DNS server (8.8.8.8 by default) and returned back to the quering host. For example, let's query an "A" record for a domain and observe results:
+```bash
+DNSCHEF_IP="<DNSCHEF_HOST_IP>"
+PROXY_IP="<BURP_ZAP_HOST_IP>"
 
-    $ host -t A thesprawl.org
-    thesprawl.org has address 108.59.3.64
+sudo python3.11 dnschef.py \
+  --fakeip "$PROXY_IP" \
+  --fakedomains '*.mobile.example,*.api.example,*.business.example' \
+  --interface "$DNSCHEF_IP" \
+  --debug
+```
 
-DNSChef will print the following log line showing time, source IP address, type of record requested and most importantly which name was queried:
+Set `DNSCHEF_IP` to the address of the host running DNSChef and configure the test device to use that address as its DNS server. Set `PROXY_IP` to the address where Burp Suite, OWASP ZAP or another interception proxy is listening. When DNSChef and the proxy run on the same machine, use the same address for both variables. Keep the comma-separated wildcard list quoted so the shell does not expand `*` before DNSChef receives it, and replace the reserved `.example` names with the authorized test targets.
 
-    [23:54:03] 127.0.0.1: proxying the response of type 'A' for thesprawl.org
+## Strict `--fakedomains` interception
 
-This mode is useful for simple application monitoring where you need to figure out which domains it uses for its communications.
+When `--fakedomains` is present, DNSChef applies strict handling to every domain that matches a configured fake record:
 
-DNSChef has full support for IPv6 which can be activated using *-6* or *--ipv6** flags. It works exactly as IPv4 mode with the exception that default listening interface is switched to ::1 and default DNS server is switched to 2001:4860:4860::8888. Here is a sample output:
+| Query | Result for a selected target |
+| --- | --- |
+| A, AAAA, MX, CNAME or NS with a configured value | Returns the configured fake record |
+| HTTPS/TYPE65 | Returns an HTTPS service record advertising `h2` only |
+| Known type without a configured value | Returns an empty `NOERROR` response |
+| Unknown type | Returns an empty `NOERROR` response |
 
-    # ./dnschef.py -6
-              _                _          __
-             | | version 2-jms | |       / _|
-           __| |_ __  ___  ___| |__   ___| |_
-          / _` | '_ \/ __|/ __| '_ \ / _ \  _|
-         | (_| | | | \__ \ (__| | | |  __/ |
-          \__,_|_| |_|___/\___|_| |_|\___|_|
-                       iphelix@thesprawl.org
+Queries for domains that do not match a fake record are sent to an upstream resolver normally.
 
-    [*] Using IPv6 mode.
-    [*] DNSChef started on interface: ::1
-    [*] Using the following nameservers: 2001:4860:4860::8888
-    [*] No parameters were specified. Running in full proxy mode
-    [00:35:44] ::1: proxying the response of type 'A' for thesprawl.org
-    [00:35:44] ::1: proxying the response of type 'AAAA' for thesprawl.org
-    [00:35:44] ::1: proxying the response of type 'MX' for thesprawl.org
+The HTTPS/TYPE65 response uses service priority `1`, target `.` and `alpn=h2`. It intentionally does not advertise `h3` or ECH. This is useful when testing clients that might otherwise select HTTP/3 or encrypted connection metadata and bypass an HTTP/2-oriented interception workflow.
 
-NOTE: By default, DNSChef creates a UDP listener. You can use TCP instead with the *--tcp* argument discussed later.
+## Reverse filtering with `--truedomains`
 
-Intercept all responses
------------------------
+Use `--truedomains` to proxy an allowlist normally while forging matching record types for every other domain:
 
-Now, that you know how to start DNSChef let's configure it to fake all replies to point to 127.0.0.1 using the *--fakeip* parameter:
+```bash
+python3 dnschef.py \
+  --port 5353 \
+  --fakeip 127.0.0.1 \
+  --truedomains api.example.com,*.trusted.example
+```
 
-    # ./dnschef.py --fakeip 127.0.0.1 -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [*] Cooking all A replies to point to 127.0.0.1
-    [23:55:57] 127.0.0.1: cooking the response of type 'A' for google.com to 127.0.0.1
-    [23:55:57] 127.0.0.1: proxying the response of type 'AAAA' for google.com
-    [23:55:57] 127.0.0.1: proxying the response of type 'MX' for google.com
+`--fakedomains` and `--truedomains` are mutually exclusive.
 
-In the above output you an see that DNSChef was configured to proxy all requests to 127.0.0.1. The first line of log at 08:11:23 shows that we have "cooked" the "A" record response to point to 127.0.0.1. However, further requests for 'AAAA' and 'MX' records are simply proxied from a real DNS server. Let's see the output from requesting program:
+## Fake record options
 
-    $ host google.com localhost
-    google.com has address 127.0.0.1
-    google.com has IPv6 address 2001:4860:4001:803::1001
-    google.com mail is handled by 10 aspmx.l.google.com.
-    google.com mail is handled by 40 alt3.aspmx.l.google.com.
-    google.com mail is handled by 30 alt2.aspmx.l.google.com.
-    google.com mail is handled by 20 alt1.aspmx.l.google.com.
-    google.com mail is handled by 50 alt4.aspmx.l.google.com.
+The command line exposes the most common record types:
 
-As you can see the program was tricked to use 127.0.0.1 for the IPv4 address. However, the information obtained from IPv6 (AAAA) and mail (MX) records appears completely legitimate. The goal of DNSChef is to have the least impact on the correct operation of the program, so if an application relies on a specific mailserver it will correctly obtain one through this proxied request.
+| Record | Option | Example |
+| --- | --- | --- |
+| A | `--fakeip` | `--fakeip 192.0.2.1` |
+| AAAA | `--fakeipv6` | `--fakeipv6 2001:db8::1` |
+| MX | `--fakemail` | `--fakemail mail.example` |
+| CNAME | `--fakealias` | `--fakealias alias.example` |
+| NS | `--fakens` | `--fakens ns.example` |
 
-Let's fake one more request to illustrate how to target multiple records at the same time:
+Without `--fakedomains` or `--truedomains`, a command-line fake value applies to every query of its corresponding type.
 
-    # ./dnschef.py --fakeip 127.0.0.1 --fakeipv6 ::1 -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [*] Cooking all A replies to point to 127.0.0.1
-    [*] Cooking all AAAA replies to point to ::1
-    [00:02:14] 127.0.0.1: cooking the response of type 'A' for google.com to 127.0.0.1
-    [00:02:14] 127.0.0.1: cooking the response of type 'AAAA' for google.com to ::1
-    [00:02:14] 127.0.0.1: proxying the response of type 'MX' for google.com
-
-In addition to the --fakeip flag, I have now specified --fakeipv6 designed to fake 'AAAA' record queries. Here is an updated program output:
-
-    $ host google.com localhost
-    google.com has address 127.0.0.1
-    google.com has IPv6 address ::1
-    google.com mail is handled by 10 aspmx.l.google.com.
-    google.com mail is handled by 40 alt3.aspmx.l.google.com.
-    google.com mail is handled by 30 alt2.aspmx.l.google.com.
-    google.com mail is handled by 20 alt1.aspmx.l.google.com.
-    google.com mail is handled by 50 alt4.aspmx.l.google.com.
-
-Once more all of the records not explicitly overriden by the application were proxied and returned from the real DNS server. However, IPv4 (A) and IPv6 (AAAA) were both faked to point to a local machine.
-
-DNSChef supports multiple record types:
-
-    +--------+--------------+-----------+--------------------------+
-    | Record |  Description |Argument   | Example                  |
-    +--------+--------------+-----------+--------------------------+
-    |  A     | IPv4 address |--fakeip   | --fakeip 192.0.2.1       |
-    |  AAAA  | IPv6 address |--fakeipv6 | --fakeipv6 2001:db8::1   |
-    |  MX    | Mail server  |--fakemail | --fakemail mail.fake.com |
-    |  CNAME | CNAME record |--fakealias| --fakealias www.fake.com |
-    |  NS    | Name server  |--fakens   | --fakens ns.fake.com     |
-    +--------+--------------+-----------+--------------------------+
-
-NOTE: For usability not all DNS record types are exposed on the command line. Additional records such as PTR, TXT, SOA, etc. can be specified using the --file flag and an appropriate record header. See the [external definitions file](#external-definitions-file) section below for details.
+## Configuration files
 
-At last let's observe how the application handles queries of type ANY:
-
-    # ./dnschef.py --fakeip 127.0.0.1 --fakeipv6 ::1 --fakemail mail.fake.com --fakealias www.fake.com --fakens ns.fake.com -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [*] Cooking all A replies to point to 127.0.0.1
-    [*] Cooking all AAAA replies to point to ::1
-    [*] Cooking all MX replies to point to mail.fake.com
-    [*] Cooking all CNAME replies to point to www.fake.com
-    [*] Cooking all NS replies to point to ns.fake.com
-    [00:17:29] 127.0.0.1: cooking the response of type 'ANY' for google.com with all known fake records.
+Use `--file` when different domains need different records or when using record types not exposed as command-line flags:
 
-DNS ANY record queries results in DNSChef returning every faked record that it knows about for an applicable domain. Here is the output that the program will see:
+```ini
+[A]
+api.example.com=192.0.2.10
+*.example.net=192.0.2.20
 
-    $ host -t ANY google.com localhost
-    google.com has address 127.0.0.1
-    google.com has IPv6 address ::1
-    google.com mail is handled by 10 mail.fake.com.
-    google.com is an alias for www.fake.com.
-    google.com name server ns.fake.com.
+[AAAA]
+api.example.com=2001:db8::10
 
-Filtering domains
------------------
+[TXT]
+status.example.com=intercepted
 
-Using the above example, consider you only want to intercept requests for *thesprawl.org* and leave queries to all other domains such as *webfaction.com* without modification. You can use the *--fakedomains* parameter as illustrated below:
+[SRV]
+_sip._tcp.example.com=0 5 5060 sip.example.com
+```
 
-    # ./dnschef.py --fakeip 127.0.0.1 --fakedomains thesprawl.org -q
-    [*] DNSChef started on interface: 127.0.0.1
-    [*] Using the following nameservers: 8.8.8.8  
-    [*] Cooking replies to point to 127.0.0.1 matching: thesprawl.org
-    [00:23:37] 127.0.0.1: cooking the response of type 'A' for thesprawl.org to 127.0.0.1
-    [00:23:52] 127.0.0.1: proxying the response of type 'A' for mx9.webfaction.com
+```bash
+python3 dnschef.py --port 5353 --file dnschef.ini
+```
 
-From the above example the request for *thesprawl.org* was faked; however, the request for *mx9.webfaction.com* was left alone. Filtering domains is very useful when you attempt to isolate a single application without breaking the rest.
+The implementation explicitly handles A, AAAA, MX, CNAME, NS, TXT, PTR, SOA, NAPTR, SRV, DNSKEY and RRSIG records. ANY queries return all applicable configured fake records. HTTPS/TYPE65 is generated automatically only for strict `--fakedomains` targets.
 
-NOTE: DNSChef will not verify whether the domain exists or not before faking the response. If you have specified a domain it will always resolve to a fake value whether it really exists or not.
+The supplied [dnschef.ini](dnschef.ini) contains formatting examples for the complex record types. If a domain is defined both in the file and on the command line, the command-line definition takes precedence.
 
-Reverse filtering
------------------
+## Domain matching
 
-In another situation you may need to fake responses for all requests except a defined list of domains. You can accomplish this task using the *--truedomains* parameter as follows:
+Matching is case-insensitive and supports `*` within individual domain labels. For example:
 
-    # ./dnschef.py --fakeip 127.0.0.1 --truedomains thesprawl.org,*.webfaction.com -q
-    [*] DNSChef started on interface: 127.0.0.1
-    [*] Using the following nameservers: 8.8.8.8  
-    [*] Cooking replies to point to 127.0.0.1 not matching: *.webfaction.com, thesprawl.org
-    [00:27:57] 127.0.0.1: proxying the response of type 'A' for mx9.webfaction.com
-    [00:28:05] 127.0.0.1: cooking the response of type 'A' for google.com to 127.0.0.1
+```text
+*.example.com
+*.*.example.com
+*.example.*
+```
 
-There are several things going on in the above example. First notice the use of a wildcard (*). All domains matching *.webfaction.com will be reverse matched and resolved to their true values. The request for 'google.com' returned 127.0.0.1 because it was not on the list of excluded domains.
+DNSChef does not check whether a selected domain exists before forging its response.
 
-NOTE: Wildcards are position specific. A mask of type *.thesprawl.org will match www.thesprawl.org but not www.test.thesprawl.org. However, a mask of type *.*.thesprawl.org will match thesprawl.org, www.thesprawl.org and www.test.thesprawl.org.
+## Upstream resolvers
 
-External definitions file
--------------------------
+By default, IPv4 mode uses `8.8.8.8` and IPv6 mode uses `2001:4860:4860::8888`. Override them with a comma-separated list:
 
-There may be situations where defining a single fake DNS record for all matching domains may not be sufficient. You can use an external file with a collection of DOMAIN=RECORD pairs defining exactly where you want the request to go.
+```bash
+python3 dnschef.py --nameservers 192.0.2.53,192.0.2.54#5353
+```
 
-For example, let create the following definitions file and call it *dnschef.ini*:
+Each entry supports one of these formats:
 
-    [A]
-    *.google.com=192.0.2.1
-    thesprawl.org=192.0.2.2
-    *.wordpress.*=192.0.2.3
+```text
+HOST
+HOST#PORT
+HOST#PORT#PROTOCOL
+```
 
-Notice the section header [A], it defines the record type to DNSChef. Now let's carefully observe the output of multiple queries:
+`PROTOCOL` may be `udp` or `tcp`:
 
-    # ./dnschef.py --file dnschef.ini -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [+] Cooking A replies for domain *.google.com with '192.0.2.1'
-    [+] Cooking A replies for domain thesprawl.org with '192.0.2.2'
-    [+] Cooking A replies for domain *.wordpress.* with '192.0.2.3'
-    [00:43:54] 127.0.0.1: cooking the response of type 'A' for google.com to 192.0.2.1
-    [00:44:05] 127.0.0.1: cooking the response of type 'A' for www.google.com to 192.0.2.1
-    [00:44:19] 127.0.0.1: cooking the response of type 'A' for thesprawl.org to 192.0.2.2
-    [00:44:29] 127.0.0.1: proxying the response of type 'A' for www.thesprawl.org
-    [00:44:40] 127.0.0.1: cooking the response of type 'A' for www.wordpress.org to 192.0.2.3
-    [00:44:51] 127.0.0.1: cooking the response of type 'A' for wordpress.com to 192.0.2.3
-    [00:45:02] 127.0.0.1: proxying the response of type 'A' for slashdot.org
+```bash
+python3 dnschef.py --nameservers 192.0.2.53#53#tcp
+```
 
-Both *google.com* and *www.google.com* matched the *\*.google.com* entry and correctly resolved to *192.0.2.1*. On the other hand *www.thesprawl.org* request was simply proxied instead of being modified. At last all variations of *wordpress.com*, *www.wordpress.org*, etc. matched the *\*.wordpress.\** mask and correctly resolved to *192.0.2.3*. At last an undefined *slashdot.org* query was simply proxied with a real response.
+When multiple resolvers are supplied, DNSChef randomly chooses one for each proxied request.
 
-You can specify section headers for all other supported DNS record types including the ones not explicitly exposed on the command line: [A], [AAAA], [MX], [NS], [CNAME], [PTR], [NAPTR] and [SOA]. For example, let's define a new [PTR] section in the 'dnschef.ini' file:
+The `--tcp` flag controls the incoming DNS listener. The `#tcp` suffix controls the connection from DNSChef to an upstream resolver. They are independent settings.
 
-    [PTR]
-    *.2.0.192.in-addr.arpa=fake.com
+## Listener configuration
 
-Let's observe DNSChef's behavior with this new record type:
+DNSChef listens on `127.0.0.1:53` over UDP by default.
 
-     ./dnschef.py --file dnschef.ini -q
-    [sudo] password for iphelix: 
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [+] Cooking PTR replies for domain *.2.0.192.in-addr.arpa with 'fake.com'
-    [00:11:34] 127.0.0.1: cooking the response of type 'PTR' for 1.2.0.192.in-addr.arpa to fake.com
+```bash
+# Listen on all IPv4 interfaces
+python3 dnschef.py --interface 0.0.0.0
 
-And here is what a client might see when performing reverse DNS queries:
+# Listen over TCP
+python3 dnschef.py --tcp
 
-    $ host 192.0.2.1 localhost
-    1.2.0.192.in-addr.arpa domain name pointer fake.com.
+# Listen on IPv6
+python3 dnschef.py --ipv6 --interface ::
 
-Some records require exact formatting. Good examples are SOA and NAPTR
+# Use an alternative port
+python3 dnschef.py --port 5353
+```
 
-    [SOA]
-    *.thesprawl.org=ns.fake.com. hostmaster.fake.com. 1 10800 3600 604800 3600
+Binding to `0.0.0.0` or `::` exposes the DNS service to other hosts. Do this only on a controlled network and with appropriate filtering.
 
-    [NAPTR]
-    *.thesprawl.org=100 10 U E2U+sip !^.*$!sip:customer-service@fake.com! .
+To send device traffic through DNSChef, configure the device or its network to use the host running DNSChef as its DNS server. Ensure that features such as Private DNS, Secure DNS or DNS-over-HTTPS are not bypassing the system DNS configuration during the authorized test.
 
-See sample dnschef.ini file for additional examples.
+### iOS certificate trust
 
-Advanced Filtering
-------------------
+When intercepting HTTPS from iOS through Burp Suite, OWASP ZAP or another proxy, installing the proxy CA certificate profile does not automatically enable SSL/TLS trust. If interception fails or the certificate was previously disabled, open:
 
-You can mix and match input from a file and command line. For example the following command uses both *--file* and *--fakedomains* parameters:
+```text
+Settings > General > About > Certificate Trust Settings
+```
 
-    # ./dnschef.py --file dnschef.ini --fakeip 6.6.6.6 --fakedomains=thesprawl.org,slashdot.org -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [+] Cooking A replies for domain *.google.com with '192.0.2.1'
-    [+] Cooking A replies for domain thesprawl.org with '192.0.2.2'
-    [+] Cooking A replies for domain *.wordpress.* with '192.0.2.3'
-    [*] Cooking A replies to point to 6.6.6.6 matching: *.wordpress.*, *.google.com, thesprawl.org
-    [*] Cooking A replies to point to 6.6.6.6 matching: slashdot.org, *.wordpress.*, *.google.com, thesprawl.org
-    [00:49:05] 127.0.0.1: cooking the response of type 'A' for google.com to 192.0.2.1
-    [00:49:15] 127.0.0.1: cooking the response of type 'A' for slashdot.org to 6.6.6.6
-    [00:49:31] 127.0.0.1: cooking the response of type 'A' for thesprawl.org to 6.6.6.6
-    [00:50:08] 127.0.0.1: proxying the response of type 'A' for tor.com
+Under `Enable Full Trust for Root Certificates`, enable the proxy CA certificate again and confirm the warning. If that section does not appear, verify that the CA certificate profile is installed on the device. See Apple's guide on [trusting manually installed certificate profiles](https://support.apple.com/en-gb/102390).
 
-Notice the definition for *thesprawl.org* in the command line parameter took precedence over *dnschef.ini*. This could be useful if you want to override values in the configuration file. slashdot.org still resolves to the fake IP address because it was specified in the *--fakedomains* parameter. tor.com request is simply proxied since it was not specified in either command line or the configuration file.
+## Logging and debugging
 
-Other configurations
-====================
+Normal logs use the following format:
 
-For security reasons, DNSChef listens on a local 127.0.0.1 (or ::1 for IPv6) interface by default. You can make DNSChef listen on another interface using the *--interface* parameter:
+```text
+(12:34:56) [*] 127.0.0.1: cooking the response of type 'A' for example.com to 127.0.0.1
+```
 
-    # ./dnschef.py --interface 0.0.0.0 -q
-    [*] DNSChef started on interface: 0.0.0.0
-    [*] Using the following nameservers: 8.8.8.8 
-    [*] No parameters were specified. Running in full proxy mode
-    [00:50:53] 192.0.2.105: proxying the response of type 'A' for thesprawl.org
+Useful options:
 
-or for IPv6:
+```bash
+# Save activity to a file
+python3 dnschef.py --logfile dnschef.log
 
-    # ./dnschef.py -6 --interface :: -q
-    [*] Using IPv6 mode.
-    [*] DNSChef started on interface: ::
-    [*] Using the following nameservers: 2001:4860:4860::8888
-    [*] No parameters were specified. Running in full proxy mode
-    [00:57:46] 2001:db8::105: proxying the response of type 'A' for thesprawl.org
+# Show debug details and all request logs
+python3 dnschef.py --debug
 
-By default, DNSChef uses Google's public DNS server to make proxy requests. However, you can define a custom list of nameservers using the *--nameservers* parameter:
+# Hide the startup banner
+python3 dnschef.py --quiet
+```
 
-    # ./dnschef.py --nameservers 4.2.2.1,4.2.2.2 -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 4.2.2.1, 4.2.2.2
-    [*] No parameters were specified. Running in full proxy mode
-    [00:55:08] 127.0.0.1: proxying the response of type 'A' for thesprawl.org
+During `--fakedomains` interception, the console shows request logs only for selected targets by default. Warnings, errors and startup messages remain visible. `--debug` disables that console filtering. A logfile keeps full INFO-level request activity and includes DEBUG entries when `--debug` is enabled.
 
-It is possible to specify non-standard nameserver port using IP#PORT notation:
+## Running tests
 
-    # ./dnschef.py --nameservers 192.0.2.2#5353 -q
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 192.0.2.2#5353
-    [*] No parameters were specified. Running in full proxy mode
-    [02:03:12] 127.0.0.1: proxying the response of type 'A' for thesprawl.org
+The unit tests cover nameserver parsing, strict HTTPS/TYPE65 responses, strict blocking and `--truedomains` matching:
 
-At the same time it is possible to start DNSChef itself on an alternative port using the *-p port#* parameter:
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-    # ./dnschef.py -p 5353 -q
-    [*] Listening on an alternative port 5353
-    [*] DNSChef started on interface: 127.0.0.1 
-    [*] Using the following nameservers: 8.8.8.8
-    [*] No parameters were specified. Running in full proxy mode
+## License and credits
 
-DNS protocol can be used over UDP (default) or TCP. DNSChef implements a TCP mode which can be activated with the *--tcp* flag.
-
-Internal architecture
-=====================
-
-Here is some information on the internals in case you need to adapt the tool for your needs. DNSChef is built on top of the SocketServer module and uses threading to help process multiple requests simultaneously. The tool is designed to listen on TCP or UDP ports (default is port 53) for incoming requests and forward those requests when necessary to a real DNS server over UDP.
-
-The excellent [dnslib library](https://bitbucket.org/paulc/dnslib/wiki/Home) is used to dissect and reassemble DNS packets. It is particularly useful when generating response packets based on queries.
-
-DNSChef is capable of modifing queries for records of type "A", "AAAA", "MX", "CNAME", "NS", "TXT", "PTR", "NAPTR", "SOA", "ANY". It is very easy to expand or modify behavior for any record. Simply add another **if qtype == "RECORD TYPE")** entry and tell it what to reply with.
-
-Enjoy the tool and forward all requests and comments to iphelix [at] thesprawl.org.
-
-Happy hacking!
- -Peter
+DNSChef was created by Peter Kacherginsky and Marcello Salvati. This maintained fork preserves the original BSD license; see [LICENSE](LICENSE).
