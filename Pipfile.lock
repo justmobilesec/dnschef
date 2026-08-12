@@ -1,7 +1,7 @@
 {
     "_meta": {
         "hash": {
-            "sha256": "94c22af0f0b8b36d88ea6dde717287014aeea377217798e5ad2a8cc8894fba40"
+            "sha256": "88d7ad3a6a4dead09acc921f8c8c501005585cdd4cae9a5b038ef4294fc29e4e"
         },
         "pipfile-spec": 6,
         "requires": {},
@@ -16,10 +16,11 @@
     "default": {
         "dnslib": {
             "hashes": [
-                "sha256:666bf55274a630a2925411c4ea9ca724529299bbe70f91979ad99c72c5e5099e"
+                "sha256:be56857534390b2fbd02935270019bacc5e6b411d156cb3921ac55a7fb51f1a8",
+                "sha256:e68719e633d761747c7e91bd241019ef5a2b61a63f56025939e144c841a70e0d"
             ],
             "index": "pypi",
-            "version": "==0.9.10"
+            "version": "==0.9.26"
         }
     },
     "develop": {}

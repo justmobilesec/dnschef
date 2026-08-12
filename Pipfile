@@ -6,4 +6,4 @@ verify_ssl = true
 [dev-packages]
 
 [packages]
-dnslib = "*"
+dnslib = "==0.9.26"
