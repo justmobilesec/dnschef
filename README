@@ -80,6 +80,21 @@ sudo python3.11 dnschef.py \
 
 Set `DNSCHEF_IP` to the address of the host running DNSChef and configure the test device to use that address as its DNS server. Set `PROXY_IP` to the address where Burp Suite, OWASP ZAP or another interception proxy is listening. When DNSChef and the proxy run on the same machine, use the same address for both variables. Keep the comma-separated wildcard list quoted so the shell does not expand `*` before DNSChef receives it, and replace the reserved `.example` names with the authorized test targets.
 
+### Burp Suite listener
+
+DNSChef changes the destination IP in DNS responses, but it does not translate ports. HTTPS clients therefore connect to `PROXY_IP:443`. In Burp Suite, open `Settings > Tools > Proxy`, add or edit a proxy listener, and configure:
+
+- `Bind to port`: `443`.
+- `Bind to address`: the local interface represented by `PROXY_IP`, or `All interfaces` on a controlled network.
+- `Redirect to port`: `443` when the intercepted application uses HTTPS.
+
+Choose the request handling mode according to how the application connects:
+
+- For Flutter applications or any other client that ignores the device's explicit proxy configuration, enable `Support invisible proxying`. This is required when DNSChef redirects a non-proxy-aware client directly to the Burp listener.
+- For applications that use the explicit proxy configured on the device, leave `Support invisible proxying` disabled and use the listener as a normal HTTP proxy.
+
+If Burp cannot bind directly to the privileged port 443, use an operating-system port-forwarding rule from 443 to an unprivileged Burp listener. Make sure the host firewall allows connections from the test device. See PortSwigger's documentation for [proxy listener settings](https://portswigger.net/burp/documentation/desktop/settings/tools/proxy) and [invisible proxying](https://portswigger.net/burp/documentation/desktop/tools/proxy/invisible).
+
 ## Strict `--fakedomains` interception
 
 When `--fakedomains` is present, DNSChef applies strict handling to every domain that matches a configured fake record:
